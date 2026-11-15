@@ -9,6 +9,7 @@
 public boolean acquireCoupon(String userId, String couponCode) {
     // 业务幂等：先查用户券表
     // 根据条件 WHERE user_id = ? AND coupon_code = ? 查表，返回匹配行数
+    // 防止同一用户重复领取同一张券
     Long already = userCouponMapper.selectCount(
             new LambdaQueryWrapper<UserCoupon>()
                     .eq(UserCoupon::getUserId, userId)
@@ -18,6 +19,7 @@ public boolean acquireCoupon(String userId, String couponCode) {
     }
 
     // 并发去重：短窗口 Redis 幂等键，挡住同用户同券的并发重复请求，10 秒过期
+    // 短窗口幂等键用的是 userId 和 couponCode 而不是 requestId
     String idemKey = "coupon:acquire:" + userId + ":" + couponCode;
     Boolean firstRequest = redisTemplate.opsForValue()
             .setIfAbsent(idemKey, "1", 10, TimeUnit.SECONDS);
@@ -26,6 +28,7 @@ public boolean acquireCoupon(String userId, String couponCode) {
     }
 
     // 读券：DB 是库存权威来源。校验券是否存在、余量是否为正、是否在有效期内
+    // MyBatis-Plus 的条件查询
     Coupon coupon = couponMapper.selectOne(
             new LambdaQueryWrapper<Coupon>().eq(Coupon::getCouponCode, couponCode));
     if (coupon == null || coupon.getRemainingCount() <= 0) {
@@ -37,6 +40,7 @@ public boolean acquireCoupon(String userId, String couponCode) {
 
     // Redis 库存键不存在时，按 DB 余量用 SETNX 创建一个库存键
     // 这个操作必须在预扣之前
+    // Redis 库存键：coupon:stock:{couponCode}  
     seedStockFromDbIfAbsent(couponCode, coupon.getRemainingCount());
 
     // Redis 预扣库存
@@ -101,13 +105,13 @@ WHERE coupon_code = #{couponCode} AND remaining_count > 0 AND version = #{versio
 
 按 `userId + couponCode` 查 `user_coupon`，已领过直接抛 "您已领取过该优惠券"。这是长期约束，保证同一张券一人一份。
 
-2.短窗口并发去重：
+2.短窗口并发去重(注意短窗口 Redis 键也是由 userId、couponCode 组成的，而不是 requestId)：
 
 写 Redis 幂等键 `coupon:acquire:{userId}:{couponCode}`，`SETNX` + 10 秒 TTL；写不进去说明同用户同券有并发重复请求，快速拒绝 "操作过于频繁"。
 
 3.读券模板并校验：
 
-查 `coupon` 表。券不存在/ `remaining_count <= 0` /已过 `end_time` 直接拒绝。
+查 `coupon` 表。券不存在 / `remaining_count <= 0` / 已过 `end_time` 直接拒绝。
 
 4.回源播种：
 
@@ -119,7 +123,7 @@ Redis 库存键不存在时，用 `SETNX` 按 DB 余量把它建起来；已存�
 
 6.注册回滚补偿回调：
 
-登记事务同步：事务一旦回滚，把 Redis 预扣的库存加回去、删掉幂等键。
+登记事务同步：事务一旦回滚，把 Redis 预扣的库存加回去、删掉短窗口幂等键。
 
 7.DB 乐观锁扣减：
 
@@ -198,7 +202,7 @@ public BigDecimal applyToOrder(String userId, String couponCode,
 
 ```sql
 UPDATE user_coupon
-SET status = 1, used_time = #{usedTime}, order_no = #{orderNo}
+SET status = 1, used_time = #{usedTime}, order_no = #{orderNo}  // 绑定订单号
 WHERE user_id = #{userId} AND coupon_code = #{couponCode} AND status = 0
 ```
 
@@ -492,13 +496,13 @@ ORDER BY id LIMIT #{limit}
 
 为什么连续两轮同一偏差才进行修复？
 
-因为领券是先扣 Redis 再提交 DB，修复则是以 DB 侧数据为准，两步之间有一个短暂窗口，如果出现一次不一致就改的话反而会把 Redis 改错
+因为领券是先扣 Redis 再提交 DB (期间 Redis 和 DB 会有短暂的不一致)，如果出现一次不一致就改的话反而会把 Redis 侧数据改成 DB 上的未更新值。
 
 4.修复用 Lua CAS，不直接覆盖
 
-修的时候先确认 "当前值还是我刚才看到的那个值"，是才写成 DB 值；如果这期间又有人领券扣过，就放弃本轮，下轮重新看。
+修的时候先确认 "当前值还是不是我刚才看到的那个值"，是才进行修复；如果这期间又有人领券扣过，就放弃本轮修复。
 
-为什么要 "确认当前值还是我刚才看到的那个值"?
+为什么要 "确认当前值还是不是我刚才看到的那个值"?
 
 因为确认修复和开始修复两步有时间差，期间可能又有并发领券把 Redis 计数扣减，若直接按旧观测值覆盖写回 DB 值，会把这期间刚扣掉的额度又还回市场，造成重复放券。
 
