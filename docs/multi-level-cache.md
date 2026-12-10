@@ -2,6 +2,85 @@
 
 ## 读取——ProductDetailService
 
+### 读路径主干——loadCachedOrFromDb
+
+```java
+private ProductDetailVO loadCachedOrFromDb(Long productId) {
+    // L1：本地 Caffeine，正缓存和负缓存都在这份里（detail == null 表示负缓存）
+    CachedProductDetail local = readLocal(productId);
+    if (local != null) {
+        return local.detail();                          // 命中即返回；负缓存时返回 null，上层按 404 处理
+    }
+
+    // L2：Redis 分布式缓存
+    CachedProductDetail fromRedis = readRedis(productId);
+    if (fromRedis != null) {
+        // 回填本地时带上 Redis 那份的版本号，让本地缓存也能参与后续的版本裁决
+        return fromRedis.detail();
+    }
+
+    // L3：布隆过滤器防穿透。两个条件必须同时成立才允许 "否决"：
+    // 预热成功（启动和每 5 分钟各做一次 “把 product_spu 里所有未删除的 id 装进一个新布隆过滤器、构建成功后整体替换”）过、位图判定不存在
+    if (bloom.isWarmed() && !bloom.mightContain(productId)) {
+        // 判定不存在，回写负缓存
+        // 写负缓存也需要版本，否则无法参与版本裁决，可能挡住新上架商品
+        Long version = readVersion(productId);
+        // 读不到 version，Redis 故障，不写负缓存
+        // 写入失败（version 更新），不能断言不存在，只有负缓存真正写成功，才允许返回 "不存在"
+        if (version != null && tryFillNegative(productId, version)) {
+            log.debug("[ProductDetail] filtered by bloom | productId={}", productId);
+            return null;
+        }
+    }
+
+    // 击穿防护：同一商品同时只允许一个请求回源，其余请求等待或降级
+    RLock lock = redissonClient.getLock(CacheConstants.LOCK_PRODUCT_DETAIL + productId);
+    boolean locked = false;
+    try {
+        // 显式传 leaseTime：不传会触发 Redisson 看门狗机制，一旦某条路径漏了 unlock，这个商品会被永久锁死
+        locked = lock.tryLock(lockWaitMs, lockLeaseMs, TimeUnit.MILLISECONDS);
+        if (!locked) {
+            // 抢不到锁 = 另一个请求正在回源，而不是商品不存在
+            // 降级为直接读一次 DB：只读、不写缓存、不回填，避免和持锁者互相覆盖
+            log.warn("[ProductDetail] lock busy, degrading to direct DB read | productId={}", productId);
+            return loadFromDB(productId);
+        }
+
+        // Double-Check：等锁这段时间，持锁者可能已经把结果回填进 Redis 了
+        if (doubleCheck != null) {
+            return doubleCheck.detail();
+        }
+
+        // 版本在读 DB 之前取，这样读库期间发生的写一定会让后续版本比较失败，回填被拒绝
+        Long version = readVersion(productId);
+        ProductDetailVO vo = loadFromDB(productId);
+
+        if (vo == null) {
+            // DB 也没有 → 说明真的不存在，写负缓存（带版本，TTL 较短，默认 60s）
+            if (version != null) {
+                tryFillNegative(productId, version);
+            }
+        } else {
+            // DB 存在，先补布隆，这一步与回填成败无关，补上就能让后续请求在 L3 被放行
+            if (version != null) {
+                // 回填正缓存：Lua 里做「版本仍是 v0 才 SET」，期间有写提交就自动放弃
+                tryFillPositive(productId, version, vo);
+            }
+        }
+        return vo;
+    } catch (InterruptedException e) {
+        // 恢复中断标志（否则中断信号被吞掉，上层线程池无法感知）
+        Thread.currentThread().interrupt();
+        // 被中断同样不等于「商品不存在」：降级直读 DB，不写缓存
+        return loadFromDB(productId);
+    } finally {
+        if (locked && lock.isHeldByCurrentThread()) {
+            lock.unlock();
+        }
+    }
+}
+```
+
 ## 写入——ProductWriteService
 
 ## 商品变更消息发布——ProductCacheNotifier
