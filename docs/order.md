@@ -5,9 +5,8 @@
 ### 创建订单——createOrder
 
 ```java
-// 创建订单：幂等防重+锁定库存
-// 两层幂等：requestId 挡重复请求、唯一索引(user_id, request_id)兜底防重复落单
-// 兜底靠的是唯一索引的机制
+// 创建订单：幂等防重 + 锁定库存
+// 唯一索引 (user_id, request_id) 兜底防重复落单
 @Transactional(rollbackFor = Exception.class)
 public Order createOrder(Order order, List<OrderItem> items, String requestId) {
     // 校验 1：用户身份不能为空
@@ -20,8 +19,8 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
         throw BizException.badParam("订单项不能为空");
     }
 
-    // 校验 3：每个 SKU 与数量都必须合法；数量必须大于 0，
-    // 否则负数会把库存锁定变成“反向加锁”（SQL 层另有 n > 0 兜底）
+    // 校验 3：每个 SKU 与数量都必须合法
+    // 数量必须大于 0，否则负数会把库存锁定变成 "反向加锁"（SQL 层另有 n > 0 兜底）
     // 反向加锁：库存锁定量不增反减
     for (OrderItem item : items) {
         if (item == null || item.getSkuId() == null
@@ -35,7 +34,7 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
     if (requestId != null && !requestId.isBlank()) {
         idemKey = idempotencyKey(order.getUserId(), requestId);
 
-        // 先查库：Redis 丢键（重启/过期）时，唯一索引仍能保证不会落两单
+        // 先查数据库
         Order existingByRequest = orderMapper.selectOne(new LambdaQueryWrapper<Order>()
                 .eq(Order::getUserId, order.getUserId())
                 .eq(Order::getRequestId, requestId));
@@ -148,7 +147,7 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
 
 1.校验：用户身份、订单项不能为空，每个 SKU 与数量都必须合法
 
-2.
+2.根据 requestId、userId 去 ... 数据库查找 ... 
 
 ### 支付——payOrder
 
