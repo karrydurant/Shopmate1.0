@@ -2,6 +2,8 @@
 
 ## 读取——ProductDetailService
 
+### 等待方法——防击穿
+
 ### 读路径主干——loadCachedOrFromDb
 
 ```java
@@ -33,7 +35,7 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
         }
     }
 
-    // 击穿防护：同一商品同时只允许一个请求回源，其余请求等待或降级
+    // 击穿防护：同一商品同时只允许一个请求回源（打到 MySQL 数据库），其余请求等待或降级
     RLock lock = redissonClient.getLock(CacheConstants.LOCK_PRODUCT_DETAIL + productId);
     boolean locked = false;
     try {
