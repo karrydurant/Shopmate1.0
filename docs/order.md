@@ -217,7 +217,7 @@ public void transition(Long orderId, OrderStatus to, String operator) {
 }
 ```
 
-读订单流转的起点 from，状态机校验 from->to 是否合法，合法就进行 CAS 乐观更新：UPDATE orders SET status=to WHERE id=? AND status=from，这也保证了后续 payOrder 方法中不会因为高并发产生问题
+读订单流转的起点 from，状态机校验 from->to 是否合法，合法就进行 CAS 乐观更新：UPDATE orders SET status=to WHERE id=? AND status=from，这也保证了后续其他调用 transition 的方法不会因为高并发产生问题
 
 记录流转日志，状态流转失败报冲突
 
@@ -244,9 +244,11 @@ public Order payOrder(String orderNo) {
 }
 ```
 
-支付 payOrder 就只做了状态流转 + 锁定库存变为真实扣减（扣减失败会回滚）
+支付 payOrder 做了：
 
-### ✔️订单取消、订单超时——cancelOrder
+状态流转 + 锁定库存变为真实扣减（扣减失败会回滚，因为将它注册为了事务）
+
+### ✔️订单取消（用户主动取消和订单超时自动取消）——cancelOrder
 
 ```java
 // 取消订单
@@ -281,11 +283,13 @@ public Order cancelOrder(String orderNo, String operator) {
 }
 ```
 
-取消订单 cancelOrder 就只做了状态流转 + 归还锁定库存
+取消订单 cancelOrder 做了：
+
+状态流转 + 归还锁定库存
 
 值得注意的是如果归还锁定失败（affected == 0），只记 warn，不抛异常，因为 affected == 0 意味着做了重复归还，如果抛异常会让整个事务回滚，订单状态退回，超时任务（一个每 60 秒跑一次的定时扫描，把到了支付时限还没付钱的订单自动取消）下一轮又会捞到它重试，于是进入一个无法自愈的死循环，所以留痕即可
 
-### 退款——refundOrder
+### ✔️退款——refundOrder
 
 ```java
 // 退款——状态流转 + 库存回补 + 退券，不碰资金
@@ -299,13 +303,13 @@ public Order refundOrder(String orderNo) {
     // 是否回补库存，要靠这个来源状态判断
     OrderStatus from = OrderStatus.of(order.getStatus());
 
-    // 先 CAS 裁决：只有 未发货/已发货/退货入库 → 退款中 能过
+    // 先 CAS 裁决：只有 "未发货/已发货/退货入库 → 退款中" 能过
     transition(order.getId(), OrderStatus.REFUNDING, OPERATOR_ADMIN);
 
     // 按来源状态决定是否回补库存：
-    //   PAID（未发货）：货没出去，退款时加回可售池，只有这一种会补；
-    //   SHIPPED（仅退款不退货）：货在用户手上，不补；
-    //   RETURNED（已退货入库）：入库时已补过，再补就是重复加
+    // PAID（未发货）：货没出去，退款时加回可售池，只有这一种会补；
+    // SHIPPED（仅退款不退货）：货在用户手上，不补；
+    // RETURNED（已退货入库）：入库时已补过，再补就是重复加
     if (from == OrderStatus.PAID) {
         restoreStockOf(order, "refund");
     }
@@ -328,13 +332,15 @@ public Order refundOrder(String orderNo) {
 
 1.先读原状态，要根据原状态判断是否回补库存
 
-2.CAS 状态流转
+2.CAS 状态流转：原状态->退款中
 
 3.只有原状态是 PAID 才回补库存
 
-4.退券
+4.退券：由于前面 transition 的并发保护，券不会被退两次
 
 5.状态流转：退款中->已退款
+
+考虑了退货退款：returned->退款中->已退款
 
 ## 库存操作对应的 SQL 语句——ProductSkuMapper
 
