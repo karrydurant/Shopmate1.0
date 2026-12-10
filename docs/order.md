@@ -72,7 +72,9 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
         }
 
         order.setRequestId(requestId);
-        // 把“提交后写入最终幂等键”注册到事务回调；回滚时自动删键
+        // 挂回调，现在什么都不做
+        // 如果事务提交成功，键从 PENDING 改成 orderNo，TTL 重置为 24 小时
+        // 如果是回滚，把占位还回去，让这个 requestId 能被重新使用
         registerIdempotencyFinalizer(idemKey, order.getOrderNo());
     }
 
@@ -123,7 +125,7 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
     // 落库：订单主表 + 订单项批量插入
     orderMapper.insert(order);
 
-    // 订单项批量插入：k 件商品从 k 次往返降到 1 次。
+    // 订单项批量插入：一条 INSERT 带多组 VALUES，k 件商品从 k 次往返降到 1 次
     // id 需在此显式分配：order_item 没有自增列，自定义批量 SQL 绕过了 MyBatis-Plus 的默认主键填充
     for (OrderItem item : items) {
         item.setOrderId(order.getId());
@@ -131,8 +133,8 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
     }
     orderItemMapper.insertBatch(items);
 
-    // 无事务环境（如单测直接调用）下补写幂等键；
-    // 有事务时由前面注册的 afterCommit 回调写入，保证键指向的订单已真正提交，回滚即删键
+    // 无事务环境（如单测直接调用）下补写幂等键
+    // 有事务时由前面注册的 afterCommit 回调写入，保证键指向的订单已真正提交，如果没提交回滚了就删掉键
     if (idemKey != null && !TransactionSynchronizationManager.isSynchronizationActive()) {
         writeIdempotencyKey(idemKey, order.getOrderNo());
     }
@@ -147,7 +149,31 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
 
 1.校验：用户身份、订单项不能为空，每个 SKU 与数量都必须合法
 
-2.根据 requestId、userId 去 ... 数据库查找 ... 
+2.去数据库的 orders 表里按照 user_id + request_id 查 "这个用户提交的订单有没有已经落库" ：`SELECT * FROM orders WHERE deleted = 0 AND user_id = 'u-demo-001' AND request_id = 'req-20261210-0001';`
+
+3.接着使用 Redis 幂等键占位：SET NX 成功表示是首次请求，键值先记为 PENDING（如果 Redis 不可用就直接放行，靠数据库侧的唯一索引兜底）
+
+4.如果占位失败，说明有相同 requestId 的请求在处理或已完成，尝试获取订单
+
+5.先去读 Redis 幂等键的值：
+
+是 orderNo，第一次请求已提交，键里存的是订单号，按 `orderNo + userId` 去 `orders` 表查出这张订单，返回给重复请求
+
+是 PENDING，查不到已完成订单，返回 null，上层抛 "正在处理中，请稍后重试"
+
+6.orderNo 幂等主要防重复单号（当前 HTTP 入口不会触发，因为单号是服务端生成的）
+
+7.计算金额：名称与单价一律取 DB 的 SKU 快照，不接受客户端传入
+
+8.用券抵扣：门槛/有效期/券型/归属校验与核销都在 applyToOrder 内完成
+
+9.锁定库存：条件 UPDATE，可售不足时受影响行数为 0，即库存不足
+
+10.落库：订单主表 + 订单项批量插入
+
+在上述内容完成事务提交成功后，会把 Redis 幂等键的值写为 orderNo
+
+上述出现错误事务回滚的话，就删掉 Redis 幂等键
 
 ### 支付——payOrder
 
