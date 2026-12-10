@@ -2,7 +2,7 @@
 
 ## OrderService
 
-### 创建订单——createOrder
+### ✔️创建订单——createOrder
 
 ```java
 // 创建订单：幂等防重 + 锁定库存
@@ -175,105 +175,7 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
 
 上述出现错误事务回滚的话，就删掉 Redis 幂等键
 
-### 支付——payOrder
-
-```java
-public Order payOrder(String orderNo) {
-    Order order = getByOrderNo(orderNo);
-
-    // 先裁决：只有「待支付 -> 已支付」能过，并发下唯一
-    transition(order.getId(), OrderStatus.PAID, OPERATOR_USER);
-
-    // 再把锁定库存转为实际扣减（失败即抛，状态变更随之回滚）
-    for (OrderItem item : orderItemsOf(order.getId())) {
-        int affected = skuMapper.deductStock(item.getSkuId(), item.getQuantity());
-        if (affected == 0) {
-            throw BizException.conflict("库存锁定已失效，无法支付: " + item.getProductName());
-        }
-    }
-
-    Order paid = getByOrderNo(orderNo);
-    log.info("[Order] paid | orderNo={} | amount={}", orderNo, paid.getPayAmount());
-    return paid;
-}
-```
-
-### 取消、超时——cancelOrder
-
-```java
-// 取消订单
-@Transactional(rollbackFor = Exception.class)
-public Order cancelOrder(String orderNo, String operator) {
-    // 按单号查订单，不存在抛 404
-    Order order = getByOrderNo(orderNo);
-
-    // 先 CAS 状态：待支付 → 已取消。并发下只有抢到状态的那一个能继续，
-    // 已支付/已取消的单在这里就被状态机拒绝，走不到后面的退券和归还
-    transition(order.getId(), OrderStatus.CANCELLED, operator);
-
-    couponService.returnForOrder(order.getCouponCode(), orderNo);
-
-    // 逐键归还锁定库存
-    for (OrderItem item : orderItemsOf(order.getId())) {
-        int affected = skuMapper.releaseStock(item.getSkuId(), item.getQuantity());
-        if (affected == 0) {
-            // 与支付侧扣减失败相反：这里只记 warn，不抛异常。
-            // 0 行说明这批锁定量已不在账上（重复归还）
-            // 如果抛异常的话会让整个事务回滚，订单状态退回
-            // 超时任务下一轮又会捞到它重试，于是进入一个无法自愈的死循环，所以留痕即可
-            log.warn("[Order] release affected 0 rows | orderNo={} | skuId={} | qty={}",
-                    orderNo, item.getSkuId(), item.getQuantity());
-        }
-    }
-
-    // 重新查库返回取消后的最新订单
-    Order cancelled = getByOrderNo(orderNo);
-    log.info("[Order] cancelled | orderNo={} | locked stock returned", orderNo);
-    return cancelled;
-}
-```
-
-### 未发货退款——refundOrder
-
-```java
-// 退款——状态流转 + 库存回补 + 退券，不碰资金
-// 两次状态流转和回补、退券在同一事务，任一步抛异常，整笔事务一起回滚
-@Transactional(rollbackFor = Exception.class)
-public Order refundOrder(String orderNo) {
-    // 按单号查订单，不存在抛 404
-    Order order = getByOrderNo(orderNo);
-
-    // 先记下退款前的来源状态：下一步 CAS 后状态已变成退款中，就读不到原来的状态了。
-    // 是否回补库存，要靠这个来源状态判断
-    OrderStatus from = OrderStatus.of(order.getStatus());
-
-    // 先 CAS 裁决：只有 未发货/已发货/退货入库 → 退款中 能过，并发下唯一。
-    // 抢到退款中的那一个，才会走到下面的回补和退券
-    transition(order.getId(), OrderStatus.REFUNDING, OPERATOR_ADMIN);
-
-    // 按来源状态决定是否回补库存：
-    //   PAID（未发货）：货没出去，退款时加回可售池，只有这一种会补；
-    //   SHIPPED（仅退款不退货）：货在用户手上，不补；
-    //   RETURNED（已退货入库）：入库时已补过，再补就是重复加
-    if (from == OrderStatus.PAID) {
-        restoreStockOf(order, "refund");
-    }
-
-    // 只有抢到退款中状态的请求会走到这里，券不会被退两次
-    couponService.returnForOrder(order.getCouponCode(), orderNo);
-
-    // 第二步 CAS：退款中 → 已退款。
-    transition(order.getId(), OrderStatus.REFUNDED, OPERATOR_ADMIN);
-
-    // 重新查库返回退款后的最新订单
-    Order refunded = getByOrderNo(orderNo);
-    log.info("[Order] refunded | orderNo={} | amount={} | from={} | restocked={} | no money move",
-            orderNo, refunded.getPayAmount(), from.getDesc(), from == OrderStatus.PAID);
-    return refunded;
-}
-```
-
-### 状态流转——transition
+### ✔️状态流转——transition
 
 ```java
 // 订单状态流转
@@ -295,7 +197,6 @@ public void transition(Long orderId, OrderStatus to, String operator) {
     int affected = orderMapper.transitionStatus(orderId, from.getCode(), to.getCode());
 
     // 影响行数为 0：说明并发下状态已被别的请求改掉，本次流转失败，报冲突
-    // "影响行数" 就是这条 `UPDATE` 语句实际改动了几行数据，由数据库返回
     if (affected == 0) {
         throw BizException.conflict("订单状态已变更，请刷新后重试");
     }
@@ -315,6 +216,125 @@ public void transition(Long orderId, OrderStatus to, String operator) {
             orderId, from.getDesc(), to.getDesc(), logRow.getOperator());
 }
 ```
+
+读订单流转的起点 from，状态机校验 from->to 是否合法，合法就进行 CAS 乐观更新：UPDATE orders SET status=to WHERE id=? AND status=from，这也保证了后续 payOrder 方法中不会因为高并发产生问题
+
+记录流转日志，状态流转失败报冲突
+
+### ✔️支付——payOrder
+
+```java
+@Transactional(rollbackFor = Exception.class)
+public Order payOrder(String orderNo) {
+    Order order = getByOrderNo(orderNo);
+
+    transition(order.getId(), OrderStatus.PAID, OPERATOR_USER);
+
+    // 再把锁定库存转为实际扣减（失败即抛，状态变更随之回滚）
+    for (OrderItem item : orderItemsOf(order.getId())) {
+        int affected = skuMapper.deductStock(item.getSkuId(), item.getQuantity());
+        if (affected == 0) {
+            throw BizException.conflict("库存锁定已失效，无法支付: " + item.getProductName());
+        }
+    }
+
+    Order paid = getByOrderNo(orderNo);
+    log.info("[Order] paid | orderNo={} | amount={}", orderNo, paid.getPayAmount());
+    return paid;
+}
+```
+
+支付 payOrder 就只做了状态流转 + 锁定库存变为真实扣减（扣减失败会回滚）
+
+### ✔️订单取消、订单超时——cancelOrder
+
+```java
+// 取消订单
+@Transactional(rollbackFor = Exception.class)
+public Order cancelOrder(String orderNo, String operator) {
+    // 按单号查订单，不存在抛 404
+    Order order = getByOrderNo(orderNo);
+
+    // 先 CAS 状态：待支付 → 已取消。并发下只有抢到状态的那一个能继续
+    // 已支付 / 已取消的单在这里就被状态机拒绝，走不到后面的退券和归还
+    transition(order.getId(), OrderStatus.CANCELLED, operator);
+
+    couponService.returnForOrder(order.getCouponCode(), orderNo);
+
+    // 逐键归还锁定库存
+    for (OrderItem item : orderItemsOf(order.getId())) {
+        int affected = skuMapper.releaseStock(item.getSkuId(), item.getQuantity());
+        if (affected == 0) {
+            // 与支付侧扣减失败相反：这里只记 warn，不抛异常
+            // 0 行说明这批锁定量已不在账上（重复归还）
+            // 如果抛异常的话会让整个事务回滚，订单状态退回
+            // 超时任务下一轮又会捞到它重试，于是进入一个无法自愈的死循环，所以留痕即可
+            log.warn("[Order] release affected 0 rows | orderNo={} | skuId={} | qty={}",
+                    orderNo, item.getSkuId(), item.getQuantity());
+        }
+    }
+
+    // 重新查库返回取消后的最新订单
+    Order cancelled = getByOrderNo(orderNo);
+    log.info("[Order] cancelled | orderNo={} | locked stock returned", orderNo);
+    return cancelled;
+}
+```
+
+取消订单 cancelOrder 就只做了状态流转 + 归还锁定库存
+
+值得注意的是如果归还锁定失败（affected == 0），只记 warn，不抛异常，因为 affected == 0 意味着做了重复归还，如果抛异常会让整个事务回滚，订单状态退回，超时任务（一个每 60 秒跑一次的定时扫描，把到了支付时限还没付钱的订单自动取消）下一轮又会捞到它重试，于是进入一个无法自愈的死循环，所以留痕即可
+
+### 退款——refundOrder
+
+```java
+// 退款——状态流转 + 库存回补 + 退券，不碰资金
+// 两次状态流转和回补、退券在同一事务，任一步抛异常，整笔事务一起回滚
+@Transactional(rollbackFor = Exception.class)
+public Order refundOrder(String orderNo) {
+    // 按单号查订单，不存在抛 404
+    Order order = getByOrderNo(orderNo);
+
+    // 先记下退款前的来源状态：下一步 CAS 后状态已变成退款中，就读不到原来的状态了。
+    // 是否回补库存，要靠这个来源状态判断
+    OrderStatus from = OrderStatus.of(order.getStatus());
+
+    // 先 CAS 裁决：只有 未发货/已发货/退货入库 → 退款中 能过
+    transition(order.getId(), OrderStatus.REFUNDING, OPERATOR_ADMIN);
+
+    // 按来源状态决定是否回补库存：
+    //   PAID（未发货）：货没出去，退款时加回可售池，只有这一种会补；
+    //   SHIPPED（仅退款不退货）：货在用户手上，不补；
+    //   RETURNED（已退货入库）：入库时已补过，再补就是重复加
+    if (from == OrderStatus.PAID) {
+        restoreStockOf(order, "refund");
+    }
+
+    // 由于前面 transition 的并发保护，券不会被退两次
+    couponService.returnForOrder(order.getCouponCode(), orderNo);
+
+    // 第二步 CAS：退款中 → 已退款。
+    transition(order.getId(), OrderStatus.REFUNDED, OPERATOR_ADMIN);
+
+    // 重新查库返回退款后的最新订单
+    Order refunded = getByOrderNo(orderNo);
+    log.info("[Order] refunded | orderNo={} | amount={} | from={} | restocked={} | no money move",
+            orderNo, refunded.getPayAmount(), from.getDesc(), from == OrderStatus.PAID);
+    return refunded;
+}
+```
+
+##### 未发货退款的流程
+
+1.先读原状态，要根据原状态判断是否回补库存
+
+2.CAS 状态流转
+
+3.只有原状态是 PAID 才回补库存
+
+4.退券
+
+5.状态流转：退款中->已退款
 
 ## 库存操作对应的 SQL 语句——ProductSkuMapper
 
