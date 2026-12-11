@@ -63,6 +63,7 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
     CachedProductDetail fromRedis = readRedis(productId);
     if (fromRedis != null) {
         // 回填本地时带上 Redis 那份的版本号，让本地缓存也能参与后续的版本裁决
+        localFill(productId, fromRedis.version(), fromRedis.detail());
         return fromRedis.detail();
     }
 
@@ -92,7 +93,9 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
 
         // 下述代码只有抢到锁才会执行（先读 Redis 再读 DB）
         // Double-Check：等锁这段时间，持锁者可能已经把结果回填进 Redis 了
+        CachedProductDetail doubleCheck = readRedis(productId);
         if (doubleCheck != null) {
+            localFill(productId, doubleCheck.version(), doubleCheck.detail());
             // 不直接读 DB，等待回写 Redis 成功后读 Redis，除非预算耗尽才降级直接读库
             return doubleCheck.detail();
         }
@@ -103,7 +106,7 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
 
         if (vo == null) {
             // DB 也没有 → 说明真的不存在，写负缓存（带版本号回写，TTL 较短，默认 60s）
-            // 之所以这里不补布隆是因为布隆过滤器添加元素方便，删除元素困难
+            // 没必要补布隆
             if (version != null) {
                 tryFillNegative(productId, version);
             }
@@ -113,6 +116,7 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
                 // 回填正缓存：Lua 里做「版本仍是 v0 才 SET」，期间有写提交就自动放弃
                 tryFillPositive(productId, version, vo);
             }
+            bloom.markPresent(productId);
         }
         return vo;
     } catch (InterruptedException e) {
@@ -124,6 +128,24 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
         if (locked && lock.isHeldByCurrentThread()) {
             lock.unlock();
         }
+    }
+}
+```
+
+### 水位线机制配套代码——localFill、readLocal、tryFillNegative
+
+```java
+private void localFill(Long productId, long version, ProductDetailVO vo) {
+    Long watermark = watermarks.getIfPresent(productId);  // 第一次查水位线：本实例是否已经知道有更新的一代了
+    if (watermark != null && watermark > version) {
+        return;                                 
+    }
+    localCache.put(productId, vo == null
+            ? CachedProductDetail.negative(version)
+            : CachedProductDetail.positive(version, vo));
+    watermark = watermarks.getIfPresent(productId);  // 写之后再查一遍水位线：
+    if (watermark != null && watermark > version) {
+        localCache.invalidate(productId);         
     }
 }
 ```
