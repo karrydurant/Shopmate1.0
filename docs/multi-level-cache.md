@@ -154,6 +154,8 @@ private void localFill(Long productId, long version, ProductDetailVO vo) {
 
 ## 商品变更消息发布——ProductCacheNotifier
 
+
+
 ## 问题
 
 ### 商品信息的存储结构
