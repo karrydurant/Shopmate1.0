@@ -2,7 +2,52 @@
 
 ## 读取——ProductDetailService
 
-### 等待方法——防击穿
+### ✔️等待方法——awaitInflightFill（防击穿）
+
+```java
+private ProductDetailVO awaitInflightFill(Long productId) {
+    // 绝对截止时间
+    // 如果不设置截止时间，线程就会一直等到 Redis 回填完成，读到回填后的值才会终止，但它可能永远等不到回填完成：
+    // 1.持锁者线程拿到锁之后挂了
+    // 2.持锁者回填被版本比较拒绝（读 DB 期间有写提交）
+    // 等待时间设为 200 ms
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(inflightWaitMs);
+    while (System.nanoTime() < deadline) {
+        // 先 "睡" 一会，等 Redis 侧写入成功后再去读
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(lockPollMs));
+        // 如果线程被要求停下
+        if (Thread.currentThread().isInterrupted()) {
+            Thread.currentThread().interrupt();
+            break;
+        }
+
+        // 重读一次 Redis
+        CachedProductDetail filled = readRedis(productId);
+        if (filled != null) {
+            // 命中，持锁者已成功回填 Redis
+            // 顺手回填本地 Caffeine
+            localFill(productId, filled.version(), filled.detail());
+
+            // 用 debug：热点 key 失效瞬间这条路径会被打很多次，info 会把日志刷爆
+            log.debug("[ProductDetail] served by inflight fill | productId={} | version={}",
+                    productId, filled.version());
+
+            return filled.detail();
+        }
+
+        // 没命中就进入下一轮，可能是回写还没完成，也可能是它回填时被版本比较拒了
+        // 读 DB 期间有写提交 —— 线程一直等不到回写 Redis 的结果，靠预算截止兜底
+    }
+
+    // 预算耗尽仍未等到回填：降级直读 DB，且只读不回写缓存
+    // 之所以不回写缓存：
+    // 1.没拿到 "读 DB 之前的版本号"，回写时无法做版本号校验
+    // 2.写进去可能把旧值覆盖到持锁者刚写的正确值上
+    log.warn("[ProductDetail] inflight wait exhausted, degrading to direct DB read | productId={}", productId);
+
+    return loadFromDB(productId);
+}
+```
 
 ### 读路径主干——loadCachedOrFromDb
 
