@@ -49,7 +49,7 @@ private ProductDetailVO awaitInflightFill(Long productId) {
 }
 ```
 
-### 读路径主干——loadCachedOrFromDb
+### ✔️读路径主干——loadCachedOrFromDb
 
 ```java
 private ProductDetailVO loadCachedOrFromDb(Long productId) {
@@ -87,14 +87,13 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
         // 显式传 leaseTime：不传会触发 Redisson 看门狗机制，一旦某条路径漏了 unlock，这个商品会被永久锁死
         locked = lock.tryLock(lockWaitMs, lockLeaseMs, TimeUnit.MILLISECONDS);
         if (!locked) {
-            // 抢不到锁 = 另一个请求正在回源，而不是商品不存在
-            // 降级为直接读一次 DB：只读、不写缓存、不回填，避免和持锁者互相覆盖
-            log.warn("[ProductDetail] lock busy, degrading to direct DB read | productId={}", productId);
-            return loadFromDB(productId);
+            return awaitInflightFill(productId);
         }
 
+        // 下述代码只有抢到锁才会执行（先读 Redis 再读 DB）
         // Double-Check：等锁这段时间，持锁者可能已经把结果回填进 Redis 了
         if (doubleCheck != null) {
+            // 不直接读 DB，等待回写 Redis 成功后读 Redis，除非预算耗尽才降级直接读库
             return doubleCheck.detail();
         }
 
@@ -103,7 +102,8 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
         ProductDetailVO vo = loadFromDB(productId);
 
         if (vo == null) {
-            // DB 也没有 → 说明真的不存在，写负缓存（带版本，TTL 较短，默认 60s）
+            // DB 也没有 → 说明真的不存在，写负缓存（带版本号回写，TTL 较短，默认 60s）
+            // 之所以这里不补布隆是因为布隆过滤器添加元素方便，删除元素困难
             if (version != null) {
                 tryFillNegative(productId, version);
             }
