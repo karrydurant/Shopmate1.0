@@ -112,11 +112,11 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
             }
         } else {
             // DB 存在，先补布隆，这一步与回填成败无关，补上就能让后续请求在 L3 被放行
+            bloom.markPresent(productId);
             if (version != null) {
                 // 回填正缓存：Lua 里做「版本仍是 v0 才 SET」，期间有写提交就自动放弃
                 tryFillPositive(productId, version, vo);
             }
-            bloom.markPresent(productId);
         }
         return vo;
     } catch (InterruptedException e) {
@@ -130,6 +130,56 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
         }
     }
 }
+```
+
+### 回写正缓存——tryFillPositive
+
+```java
+private void tryFillPositive(Long productId, long version, ProductDetailVO vo) {
+    // TTL = 3600 + random(0..599)
+    // 抖动只加在正缓存上：应对 "一批商品同一秒写入、同一秒集体过期"
+    long ttl = CacheConstants.PRODUCT_DETAIL_TTL + ThreadLocalRandom.current().nextLong(600);
+    try {
+        String payload = CachedProductDetail.positive(version, vo).toJson();
+        // 先回写 Redis
+        // Lua 内比较 "版本号仍是 v0"，是才 SET
+        if (cacheStore.fillIfVersionMatches(productId, version, payload, ttl)) {
+            localFill(productId, version, vo); // 回写本地缓存
+            log.info("[ProductDetail] loaded from DB | productId={} | skus={} | version={}",
+                    productId, vo.getSkus() == null ? 0 : vo.getSkus().size(), version);
+        } else {
+            // 读 DB 期间有写提交：不能用旧值污染缓存，本次直接放弃
+            log.info("[ProductDetail] fill skipped, version advanced during DB read"
+                    + " | productId={} | expectedVersion={}", productId, version);
+        }
+    } catch (Exception e) {
+        // 回填失败不能把异常抛回请求链路
+        log.warn("[ProductDetail] positive fill failed | productId={} | {}", productId, e.getMessage());
+    }
+}
+```
+
+##### fillIfVersionMatches
+
+```java
+boolean fillIfVersionMatches(Long productId, long expectedVersion, String payload, long ttlSeconds) {
+    Long result = redisTemplate.execute(
+            FILL_IF_VERSION_MATCHES,
+            List.of(versionKey(productId), detailKey(productId)),
+            String.valueOf(expectedVersion), payload, String.valueOf(ttlSeconds));
+    return result != null && result == 1L;
+}
+```
+
+脚本本体 
+
+```java
+private static final DefaultRedisScript<Long> FILL_IF_VERSION_MATCHES = new DefaultRedisScript<>(
+        "local cur = redis.call('GET', KEYS[1]) or '0' " +
+                "if cur ~= ARGV[1] then return 0 end " +
+                "redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3]) " +
+                "return 1",
+        Long.class);
 ```
 
 ### 水位线机制配套代码——localFill、readLocal、tryFillNegative
