@@ -134,7 +134,17 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
 
 读商品详情的步骤：
 
+1.先读本地 Caffeine
 
+2.读 Redis 缓存，如果读到了就回填本地 localFill（带上从 Redis 中读到的版本号 version 和本地的 watermark 进行对比）
+
+3.如果布隆过滤器已经预热就用布隆过滤器拦截 productId 对应商品不存在的情况，并回写负缓存
+
+4.抢分布式锁，如果没抢到锁就进入 awaitInflightFill 方法（在有限预算时间内尝试读 Redis，如果失败，读 MySQL 兜底）
+
+5.如果抢到锁，先 double-check 尝试先读 Redis，接着再去 DB 读，如果 DB 也没有就是真没有，补负缓存，如果 DB 有就先补布隆再回填正缓存（用到的 version 是读 DB 之前取的）
+
+6.释放分布式锁
 
 ### ✔️回写正缓存——tryFillPositive
 
