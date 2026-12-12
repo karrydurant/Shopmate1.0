@@ -132,6 +132,10 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
 }
 ```
 
+读商品详情的步骤：
+
+
+
 ### ✔️回写正缓存——tryFillPositive
 
 ```java
@@ -214,7 +218,7 @@ private void localFill(Long productId, long version, ProductDetailVO vo) {
 
 在 A 写完后再检查一遍就能预防上述情况
 
-### 回写负缓存——tryFillNegative
+### ✔️回写负缓存——tryFillNegative
 
 ```java
 private boolean tryFillNegative(Long productId, long version) {
