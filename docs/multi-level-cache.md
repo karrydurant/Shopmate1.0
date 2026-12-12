@@ -214,6 +214,47 @@ private void localFill(Long productId, long version, ProductDetailVO vo) {
 
 在 A 写完后再检查一遍就能预防上述情况
 
+### 一些读方法
+
+readRedis
+
+```java
+
+```
+
+readLocal
+
+```java
+// 读 L1，并按本地水位线判断是否已经过期
+private CachedProductDetail readLocal(Long productId) {
+    CachedProductDetail cached = localCache.getIfPresent(productId);
+    // 这里不是负缓存，负缓存被存成一个 CachedProductDetail 对象，里面的 detail 字段为 null
+    if (cached == null) {
+        return null;
+    }
+    Long watermark = watermarks.getIfPresent(productId);
+    if (watermark != null && watermark > cached.version()) {
+        localCache.invalidate(productId);
+        return null;
+    }
+    return cached;
+}
+```
+
+readVersion
+
+```java
+// 读版本，Redis 不可用返回 null，跳过缓存回填
+private Long readVersion(Long productId) {
+    try {
+        return cacheStore.version(productId);
+    } catch (Exception e) {
+        log.warn("[ProductDetail] version read failed, skip cache fill | productId={} | {}", productId, e.getMessage());
+        return null; 
+    }
+}
+```
+
 ## 写入——ProductWriteService
 
 ## 商品变更消息发布——ProductCacheNotifier
