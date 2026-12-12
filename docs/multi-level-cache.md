@@ -219,7 +219,24 @@ private void localFill(Long productId, long version, ProductDetailVO vo) {
 readRedis
 
 ```java
-
+// 读 L2 并检查本地水位线。Redis 读失败按未命中处理，让请求继续回源 DB
+private CachedProductDetail readRedis(Long productId) {
+    CachedProductDetail cached;
+    try {
+        cached = CachedProductDetail.fromJson(cacheStore.getPayload(productId));
+    } catch (Exception e) {
+        log.warn("[ProductDetail] redis read failed, falling back to DB | productId={} | {}", productId, e.getMessage());
+        return null;
+    }
+    if (cached == null) {
+        return null;
+    }
+    Long watermark = watermarks.getIfPresent(productId);
+    if (watermark != null && watermark > cached.version()) {
+        return null;
+    }
+    return cached;
+}
 ```
 
 readLocal
