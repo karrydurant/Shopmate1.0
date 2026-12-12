@@ -132,7 +132,7 @@ private ProductDetailVO loadCachedOrFromDb(Long productId) {
 }
 ```
 
-### 回写正缓存——tryFillPositive
+### ✔️回写正缓存——tryFillPositive
 
 ```java
 private void tryFillPositive(Long productId, long version, ProductDetailVO vo) {
