@@ -308,9 +308,65 @@ private Long readVersion(Long productId) {
 
 ## 写入——ProductWriteService
 
+### 
+
 ## 商品变更消息发布——ProductCacheNotifier
 
+### 登记"提交后再失效"的回调——invalidateAfterCommit
 
+```java
+private void invalidateAfterCommit(String op, Long productId) {
+    // 有事务：就把失效动作登记到提交之后
+    // 每事务：就立即执行失效
+    if (TransactionSynchronizationManager.isSynchronizationActive()) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                invalidateNow(op, productId);   // ← 这行在 COMMIT 之后才被框架回调
+            }
+        });
+    } else {
+        // 没有事务：没有「提交」可等，立即执行（单测裸调走这里）
+        invalidateNow(op, productId);
+    }
+}
+```
+
+### invalidateNow
+
+```java
+private void invalidateNow(String op, Long productId) {
+    Long version = null;   // 初值 null 有三重含义
+    try {
+        // 一段 Lua 脚本：版本号加 1，续期，删除就数据，返回新版本号
+        version = productDetailService.invalidateRedis(productId);  
+    } catch (Exception e) {
+        // 如果 Redis 失效
+        log.error("[ProductWrite] cache version bump failed — Redis invalidation degraded" + " | op={} | id={} | {}", op, productId, e.getMessage());
+        // 异常不再继续向上抛出
+        // Redis 里那份旧数据只能等 1h TTL，或等下一次成功的写
+    }
+
+    try {
+         productDetailService.onProductChanged(op, productId, version);
+    } catch (Exception e) {
+        log.error("[ProductWrite] local cache invalidation failed | op={} | id={} | {}", op, productId, e.getMessage());
+    }
+
+    notifier.publish(op, productId, version);
+}
+```
+
+##### 涉及到的 Lua 脚本本体
+
+```lua
+local v = redis.call('INCR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+redis.call('DEL', KEYS[2])
+return v
+```
+
+其中 KEYS[1]：versionKey(productId)，KEYS[2]：detailKey(productId)，ARGV[1]：CacheConstants.PRODUCT_DETAIL_VERSION_TTL
 
 ## 问题
 
