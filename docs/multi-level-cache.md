@@ -308,7 +308,51 @@ private Long readVersion(Long productId) {
 
 ## 写入——ProductWriteService
 
-### 
+### 更新商品——update
+
+```java
+@Transactional
+public void update(Long productId, ProductSaveRequest req) {
+    validate(req, false);
+    ProductSpu existing = spuMapper.selectById(productId);
+    if (existing == null) {
+        throw BizException.notFound("商品不存在"); // 抛异常，事务回滚，afterCommit 根本不会注册，也就不会发失效
+    }
+    ProductSpu spu = new ProductSpu();
+    spu.setId(productId);
+    applyTo(spu, req);
+    spuMapper.updateById(spu);
+    if (req.getSkus() != null && !req.getSkus().isEmpty()) {
+        updateSkus(productId, req.getSkus());
+    }
+
+    invalidateAfterCommit("UPDATE", productId);
+    log.info("[ProductWrite] updated | id={}", productId);
+}
+```
+
+### 删除商品——delete
+
+```java
+// 软删 SPU 及其 SKU
+@Transactional
+public void delete(Long productId) {
+    ProductSpu existing = spuMapper.selectById(productId);
+    if (existing == null) {
+        // 重复删不推进版本
+        throw BizException.notFound("商品不存在"); 
+    }
+
+    List<Long> skuIds = skuMapper.selectBySpuId(productId).stream().
+map(ProductSku::getId).collect(Collectors.toList());
+    if (!skuIds.isEmpty()) {
+        skuMapper.deleteBatchIds(skuIds); // 先删子表
+    }
+    spuMapper.deleteById(productId);
+    invalidateAfterCommit("DELETE", productId);
+    log.info("[ProductWrite] deleted | id={} | skus={}", productId, skuIds.size());
+}
+```
 
 ## 商品变更消息发布——ProductCacheNotifier
 
