@@ -214,6 +214,26 @@ private void localFill(Long productId, long version, ProductDetailVO vo) {
 
 在 A 写完后再检查一遍就能预防上述情况
 
+### 回写负缓存——tryFillNegative
+
+```java
+private boolean tryFillNegative(Long productId, long version) {
+    try {
+        // 同一个信封，只是正文用 {"n":true} 表示查无此商品，不另造哨兵串
+        String payload = CachedProductDetail.negative(version).toJson();       // {"v":7,"n":true}
+        // TTL 是 60 秒，比正缓存短得多
+        if (cacheStore.fillIfVersionMatches(productId, version, payload, negativeCacheSeconds)) {
+            // 注意在 if 里面：Redis 拒绝了，L1 也不许写空值
+            localFill(productId, version, null);      // 第三个参数传 null，localFill 内部转成负缓存信封
+            return true;                              // 结论有效，可以被渲染成 404
+        }
+    } catch (Exception e) {
+        log.warn("[ProductDetail] negative fill failed | productId={} | {}", productId, e.getMessage());
+    }
+    return false;                            
+}
+```
+
 ### 一些读方法
 
 readRedis
