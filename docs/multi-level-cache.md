@@ -159,7 +159,7 @@ private void tryFillPositive(Long productId, long version, ProductDetailVO vo) {
 }
 ```
 
-##### fillIfVersionMatches
+##### 回写 Redis——fillIfVersionMatches
 
 ```java
 boolean fillIfVersionMatches(Long productId, long expectedVersion, String payload, long ttlSeconds) {
@@ -170,6 +170,14 @@ boolean fillIfVersionMatches(Long productId, long expectedVersion, String payloa
     return result != null && result == 1L;
 }
 ```
+
+redisTemplate.execute() 方法：
+
+| 形参 | 声明类型 | 本次调用实参 | 脚本内引用形式 |
+| - | - | - | - |
+| script | RedisScript<Long> | FILL_IF_VERSION_MATCHES | 整个脚本体 |
+| keys | List<K> | List.of(versionKey, detailKey) | KEYS[1]/KEYS[2] |
+| args | Object... | expectedVersion, payload, ttlSeconds | ARGV[1] / [2] / [3] |
 
 脚本本体 
 
@@ -182,23 +190,29 @@ private static final DefaultRedisScript<Long> FILL_IF_VERSION_MATCHES = new Defa
         Long.class);
 ```
 
-### 水位线机制配套代码——localFill、readLocal、tryFillNegative
+##### 回写本地缓存——localFill
 
 ```java
 private void localFill(Long productId, long version, ProductDetailVO vo) {
-    Long watermark = watermarks.getIfPresent(productId);  // 第一次查水位线：本实例是否已经知道有更新的一代了
+    Long watermark = watermarks.getIfPresent(productId);  // 第一次检查：防止数据已更新仍回写旧值
     if (watermark != null && watermark > version) {
         return;                                 
     }
     localCache.put(productId, vo == null
             ? CachedProductDetail.negative(version)
             : CachedProductDetail.positive(version, vo));
-    watermark = watermarks.getIfPresent(productId);  // 写之后再查一遍水位线：
+    watermark = watermarks.getIfPresent(productId);  // 第二次检查
     if (watermark != null && watermark > version) {
         localCache.invalidate(productId);         
     }
 }
 ```
+
+第二次检查具体防的是什么：
+
+假设有两个线程 A、B，A 线程先去 DB 拿数据，拿到的是第 n 版，然后开始回写本地缓存，期间线程 B 更新了数据库，去本地缓存中 invalidate(productId) 删除旧值，此时如果 A 回写还未完成，B 的删除操作就失去作用，旧值会被 A 重新写回。
+
+在 A 写完后再检查一遍就能预防上述情况
 
 ## 写入——ProductWriteService
 
