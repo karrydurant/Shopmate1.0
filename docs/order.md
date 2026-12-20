@@ -34,7 +34,7 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
     if (requestId != null && !requestId.isBlank()) {
         idemKey = idempotencyKey(order.getUserId(), requestId);
 
-        // 先查数据库
+        // **[1]**先查数据库
         Order existingByRequest = orderMapper.selectOne(new LambdaQueryWrapper<Order>()
                 .eq(Order::getUserId, order.getUserId())
                 .eq(Order::getRequestId, requestId));
@@ -144,6 +144,10 @@ public Order createOrder(Order order, List<OrderItem> items, String requestId) {
     return order;
 }
 ```
+
+##### [1]处的查数据库操作
+
+对应 `orderMapper.selectOne(new LambdaQueryWrapper<Order>()...)`，项目里没有 OrderMapper.xml，走的是 MyBatis-Plus 的通用 selectList
 
 ##### 创建订单的流程
 
